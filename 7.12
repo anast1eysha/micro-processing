@@ -1,0 +1,64 @@
+#include <Arduino_FreeRTOS.h>
+#include <queue.h>
+#include <LiquidCrystal_I2C.h>
+#include <iarduino_RTC.h>
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);      // адрес 0x27 или 0x3F
+iarduino_RTC rtc(RTC_DS1302, 8, 6, 7);   // RST, CLK, DAT (сверьте с пинами на схеме)
+QueueHandle_t q;
+
+struct P { int adc; float lux; };
+
+// ЗАМЕНИТЕ на свои пары из таблицы 1 (ADC по возрастанию)
+const P cal[] = {{200,10},{450,150},{700,500},{900,1500},{1023,2500}};
+const byte N = sizeof(cal) / sizeof(cal[0]);
+
+float toLux(int d) {
+  if (d <= cal[0].adc) return cal[0].lux;
+  for (byte i = 1; i < N; i++)
+    if (d <= cal[i].adc)
+      return cal[i-1].lux + (cal[i].lux - cal[i-1].lux) *
+             (float)(d - cal[i-1].adc) / (cal[i].adc - cal[i-1].adc);
+  return cal[N-1].lux;
+}
+
+void TaskMeasure(void *p) {              // приоритет 3, каждые 200 мс
+  P m;
+  for (;;) {
+    m.adc = analogRead(A0);
+    m.lux = toLux(m.adc);
+    xQueueSend(q, &m, portMAX_DELAY);
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+}
+
+void TaskDisplay(void *p) {              // приоритет 2, по событию
+  P m;
+  for (;;) {
+    if (xQueueReceive(q, &m, portMAX_DELAY) == pdPASS) {
+      lcd.setCursor(0, 0); lcd.print("Lux:"); lcd.print(m.lux, 1); lcd.print("      ");
+      lcd.setCursor(0, 1); lcd.print("ADC:"); lcd.print(m.adc);    lcd.print("    ");
+    }
+  }
+}
+
+void TaskRTC(void *p) {                  // приоритет 1, каждую секунду
+  for (;;) {
+    Serial.println(rtc.gettime("H:i:s"));
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  lcd.init(); lcd.backlight();
+  rtc.begin();
+  // rtc.settime(0, 30, 12, 7, 12, 26, 1); // один раз задать время (с, мин, ч, д, мес, г, день нед.), затем закомментировать
+  q = xQueueCreate(5, sizeof(P));
+  xTaskCreate(TaskMeasure, "M", 128, NULL, 3, NULL);
+  xTaskCreate(TaskDisplay, "D", 128, NULL, 2, NULL);
+  xTaskCreate(TaskRTC,     "R", 128, NULL, 1, NULL);
+  vTaskStartScheduler();
+}
+
+void loop() {}
